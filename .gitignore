@@ -1,0 +1,6 @@
+tools/
+build/
+signing.keystore
+*.apk
+test/out/
+__pycache__/

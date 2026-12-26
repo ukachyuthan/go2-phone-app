@@ -1,0 +1,10 @@
+from drive_test import *
+tap(*YES); time.sleep(3); shot("a_ours"); up(); shot("b_walk")
+push(); time.sleep(3); shot("c_drive"); mark("thumb lifted"); ev("UP", 216, 740); time.sleep(2)
+push(); time.sleep(2); mark("Home pressed while driving"); sh("input keyevent HOME"); time.sleep(3); sh("am start -n com.go2phone/.MainActivity"); time.sleep(2); shot("d_back")
+push(); time.sleep(2); mark("screen switched off while driving"); sh("input keyevent SLEEP"); time.sleep(3); sh("input keyevent WAKEUP"); sh("wm dismiss-keyguard"); time.sleep(3); shot("e_wake")
+push(); time.sleep(2); mark("notification shade pulled while driving"); sh("cmd statusbar expand-notifications"); time.sleep(3); sh("cmd statusbar collapse"); time.sleep(1.5); ev("UP", 216, 740)
+time.sleep(1); push(); time.sleep(2); mark("app killed while driving"); sh("am force-stop com.go2phone"); time.sleep(7)
+R = rec()
+for n, t in marks: after(R, n, t)
+print("modes", sorted(set(R["mode"].tolist())), "lowest body height", R["height"][R["mode"] == 2].min().round(3))
