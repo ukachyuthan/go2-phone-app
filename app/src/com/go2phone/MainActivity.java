@@ -107,8 +107,11 @@ public final class MainActivity extends Activity {
         root.setBackgroundColor(BG);
         setContentView(root);
         stayOnWifi();
+        android.content.IntentFilter inst = new android.content.IntentFilter(INSTALL);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(installs, inst, RECEIVER_NOT_EXPORTED); else registerReceiver(installs, inst);
         connectScreen("");
-        log("Go2 Remote 0.5 on Android " + Build.VERSION.RELEASE);
+        checkUpdate(false);
+        log("Go2 Remote 0.6 on Android " + Build.VERSION.RELEASE);
     }
 
     /** The robot is on WiFi; without this, Android may send our packets over mobile data when that WiFi has no internet. */
@@ -151,12 +154,89 @@ public final class MainActivity extends Activity {
 
     @Override public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (!f) handsOff(); else full(); }
     @Override public void onBackPressed() { if (link == null) super.onBackPressed(); else leave(); }
-    @Override protected void onDestroy() { disconnect(); unjoin(); work.getLooper().quitSafely(); super.onDestroy(); }
+    @Override protected void onDestroy() { unregisterReceiver(installs); disconnect(); unjoin(); work.getLooper().quitSafely(); super.onDestroy(); }
 
     private void full() {
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
     }
+
+    // ------------------------------------------------------------------------------------------------ updates
+    private static final String UPDATES = "https://raw.githubusercontent.com/ukachyuthan/go2-phone-app/main/";
+    private volatile String[] update;  // version code, name, SHA-256 of the APK
+    private Button updB;
+
+    private byte[] fetch(String file, int max) throws Exception {
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(UPDATES + file).openConnection();
+        c.setConnectTimeout(8000); c.setReadTimeout(15000); c.setUseCaches(false);
+        try (java.io.InputStream i = c.getInputStream()) {
+            java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream(); byte[] b = new byte[16384];
+            for (int n; (n = i.read(b)) > 0; ) { o.write(b, 0, n); if (o.size() > max) throw new Exception("the file is too large"); }
+            return o.toByteArray();
+        } finally { c.disconnect(); }
+    }
+
+    /** Only on the first screen: installing restarts the app, so never while connected to the robot. */
+    private void showUpdate(String t) { if (updB != null && link == null) { updB.setText(t); updB.setVisibility(View.VISIBLE); } }
+
+    private void checkUpdate(boolean asked) {
+        if (hot != null || link != null || switching) return;
+        if (asked) showUpdate("Looking ...");
+        new Thread(() -> {
+            String t;
+            try {
+                String[] u = new String(fetch("update.txt", 500), "UTF-8").trim().split("\\s+");
+                if (u.length != 3 || !u[2].matches("[0-9a-f]{64}")) throw new Exception("unexpected answer");
+                boolean newer = Integer.parseInt(u[0]) > getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+                update = newer ? u : null;
+                t = newer ? "Update to " + u[1] : "Up to date";
+            } catch (Exception e) { log("update check: " + e); t = "No answer: check again"; }
+            final String f = t;
+            if (asked || update != null) ui.post(() -> showUpdate(f));
+        }).start();
+    }
+
+    /** Downloads the new version, checks it against update.txt and hands it to Android, which asks once more and accepts only our signature. Settings stay. */
+    private void installUpdate() {
+        final String[] u = update;
+        if (u == null) { checkUpdate(true); return; }
+        if (link != null || hot != null || switching) return;
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            showUpdate("Allow installs, come back, press again");
+            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        showUpdate("Downloading ...");
+        new Thread(() -> {
+            try {
+                byte[] apk = fetch("Go2Remote.apk", 50 << 20);
+                StringBuilder h = new StringBuilder();
+                for (byte b : java.security.MessageDigest.getInstance("SHA-256").digest(apk)) h.append(String.format("%02x", b));
+                if (!h.toString().equals(u[2])) throw new Exception("the download is not complete yet, try again in 5 minutes");
+                android.content.pm.PackageInstaller pi = getPackageManager().getPackageInstaller();
+                android.content.pm.PackageInstaller.SessionParams sp = new android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                sp.setAppPackageName(getPackageName());
+                int id = pi.createSession(sp);
+                try (android.content.pm.PackageInstaller.Session s = pi.openSession(id)) {
+                    try (java.io.OutputStream o = s.openWrite("apk", 0, apk.length)) { o.write(apk); s.fsync(o); }
+                    Intent i = new Intent(INSTALL).setPackage(getPackageName());
+                    s.commit(android.app.PendingIntent.getBroadcast(this, id, i, android.app.PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? android.app.PendingIntent.FLAG_MUTABLE : 0)).getIntentSender());
+                }
+                ui.post(() -> showUpdate("Android asks: press Update"));
+            } catch (Exception e) { log("update: " + e); ui.post(() -> showUpdate("Did not work: " + e.getMessage())); }
+        }).start();
+    }
+
+    private static final String INSTALL = "com.go2phone.INSTALL";
+    private final android.content.BroadcastReceiver installs = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            int st = i.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -99);
+            if (st == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                Intent q = i.getParcelableExtra(Intent.EXTRA_INTENT);
+                if (q != null && link == null) startActivity(q);
+            } else if (st != android.content.pm.PackageInstaller.STATUS_SUCCESS) { log("update: " + i.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE)); showUpdate("Not installed: press to try again"); }
+        }
+    };
 
     // ------------------------------------------------------------------------------------------------ home / travel
     private boolean travel;  // fixed while connected
@@ -270,6 +350,16 @@ public final class MainActivity extends Activity {
         String abc = "abcdefghijkmnpqrstuvwxyz23456789"; StringBuilder b = new StringBuilder(); java.security.SecureRandom r = new java.security.SecureRandom();
         for (int i = 0; i < 20; i++) b.append(abc.charAt(r.nextInt(abc.length())));
         return b.toString();
+    }
+
+    private static boolean unreachable(Exception e, boolean tr) {
+        String m = String.valueOf(e.getMessage()).toLowerCase(java.util.Locale.ROOT);
+        return m.contains("timeout") || m.contains("timed out") || m.contains("unreachable") || m.contains("no route") || m.contains("failed to connect") || m.contains("connection refused");
+    }
+
+    private String lost(boolean tr) {
+        return tr ? "the robot does not answer on its own Wi-Fi. Wait a minute and try again; if it stays like this it may be back on home Wi-Fi: Leave, then Home"
+                : "the robot is not on home Wi-Fi" + (prefs.getBoolean("hotmade", false) ? ". If it is on its own Wi-Fi: Leave, Travel, then 'Robot back to home Wi-Fi'" : " (is it on, and the address right?)");
     }
 
     private boolean switching;
@@ -469,7 +559,7 @@ public final class MainActivity extends Activity {
                 if (!r.ok()) why = r.out;
                 for (int i = 0; why == null && !l.alive() && i < 60; i++) SystemClock.sleep(250);
                 if (why == null && !l.alive()) why = "it started but does not answer on UDP 9100";
-            } catch (Exception e) { why = String.valueOf(e.getMessage()); }
+            } catch (Exception e) { why = unreachable(e, travel) ? lost(travel) : String.valueOf(e.getMessage()); }
             final String w = why;
             ui.post(() -> { starting = false; if (l != link) return; if (w != null) say("could not start our service: " + w); else then.run(); });
         });
@@ -702,7 +792,12 @@ public final class MainActivity extends Activity {
         LinearLayout v = new LinearLayout(this);
         v.setOrientation(LinearLayout.VERTICAL);
         v.setPadding(px(24), px(16), px(24), px(16));
-        v.addView(text("Go2 Remote", 24, TEXT));
+        updB = button("Check for update", 0xFF33485A, this::installUpdate);
+        if (update != null) updB.setText("Update to " + update[1]);
+        LinearLayout head = new LinearLayout(this);
+        head.addView(text("Go2 Remote", 24, TEXT), new LinearLayout.LayoutParams(0, -2, 1));
+        head.addView(updB, new LinearLayout.LayoutParams(px(300), px(36)));
+        v.addView(head);
         v.addView(text("Our walking policy, our map. Connecting does not move the robot.", 13, MUTED));
         final boolean tr = travelPref();
         Button hb = button("Home Wi-Fi", tr ? 0xFF33485A : 0xFF2C6BA8, () -> { }), tb = button("Travel (robot's own Wi-Fi)", tr ? 0xFF2C6BA8 : 0xFF33485A, () -> { });
@@ -828,7 +923,7 @@ public final class MainActivity extends Activity {
                 try {
                     if (tr) { pair(l0, s); learnAp(s); }
                     else s.exec("rm -f /opt/go2-policy/pair.lock", 8000);  // back home: the laptop apps may drive again
-                } catch (Exception e) { say((tr ? "travel mode not ready: " : "could not end travel mode: ") + e.getMessage()); }
+                } catch (Exception e) { say(unreachable(e, tr) ? lost(tr) : (tr ? "travel mode not ready: " : "could not end travel mode: ") + e.getMessage()); }
                 try {  // which network file our service loads (use_policy.sh)
                     RobotShell.Result r = s.exec("cat /opt/go2-policy/ACTIVE 2>/dev/null || echo policy.npz; systemctl is-active go2-policy go2-lidar-sidecar | tr '\\n' ' '", 8000);
                     String[] l = r.out.split("\n");

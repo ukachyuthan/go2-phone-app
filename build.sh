@@ -18,3 +18,5 @@ $BT/zipalign -f 4 $OUT/base.apk $OUT/aligned.apk
 $BT/apksigner sign --ks signing.keystore --ks-pass pass:go2remote --out Go2Remote.apk $OUT/aligned.apk
 $BT/apksigner verify Go2Remote.apk
 rm -f Go2Remote.apk.idsig; ls -la Go2Remote.apk
+# what the app compares itself with: version code, name, SHA-256. Push it together with the APK.
+echo "$(sed -n 's/.*versionCode="\([0-9]*\)" android:versionName="\([^"]*\)".*/\1 \2/p' app/AndroidManifest.xml) $(sha256sum Go2Remote.apk | cut -d' ' -f1)" | tee update.txt

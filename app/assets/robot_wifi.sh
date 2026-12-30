@@ -40,8 +40,8 @@ home() {
     return 1
 }
 
-go() {  # in the background, after the reply is out
-    systemd-run --quiet --collect --unit=go2-wifi --setenv=GO2_ROOT="$R" bash "$0" "$1" || no "it is already switching: wait a minute"
+go() {  # in the background, after the reply is out. KillMode=process: otherwise systemd ends hostapd / wpa_supplicant together with this script
+    systemd-run --quiet --collect --unit=go2-wifi -p KillMode=process --setenv=GO2_ROOT="$R" bash "$0" "$1" || no "it is already switching: wait a minute"
 }
 
 case "${1:-}" in
