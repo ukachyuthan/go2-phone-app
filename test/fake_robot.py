@@ -86,6 +86,11 @@ async def handle(p):
             await map_stream(p)
         elif "go2-height-scan" in cmd:
             await scan_answers(p)
+        elif "robot_wifi.sh" in cmd:  # the script itself is tested by test/wifi_script.sh
+            open(f"{OUT}/wifi_asked", "a").write(cmd.rstrip("\n} 2>&1").split()[-1] + (" pw" + str(len(cmd.split("printf %s '")[1].split("'")[0])) if "printf %s '" in cmd else "") + f" script{cmd.count('#!/bin/bash')}\n")
+            p.stdout.write(b"ok AndroidWifi 02:15:b2:00:00:01\n" if " travel" in cmd[-20:] else b"ok\n")
+        elif "go2-wifi.ok" in cmd:
+            open(f"{OUT}/wifi_asked", "a").write("confirmed\n")
         elif "authorized_keys" in cmd and "ecdsa-sha2-nistp256 " in cmd:
             keys.add(cmd.split("ecdsa-sha2-nistp256 ")[1].split()[0])
         elif "authorized_keys" in cmd and "sed -i" in cmd:

@@ -108,7 +108,7 @@ public final class MainActivity extends Activity {
         setContentView(root);
         stayOnWifi();
         connectScreen("");
-        log("Go2 Remote 0.4 on Android " + Build.VERSION.RELEASE);
+        log("Go2 Remote 0.5 on Android " + Build.VERSION.RELEASE);
     }
 
     /** The robot is on WiFi; without this, Android may send our packets over mobile data when that WiFi has no internet. */
@@ -183,6 +183,7 @@ public final class MainActivity extends Activity {
         ConnectivityManager.NetworkCallback c = new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network n) {
                 if (hot != this) return;
+                if (!ap.isEmpty()) prefs.edit().putBoolean("hotok", true).apply();
                 cm.bindProcessToNetwork(n);
                 log("joined " + name);
                 ui.post(() -> { if (hot == this && link == null) joined.run(); });
@@ -198,7 +199,7 @@ public final class MainActivity extends Activity {
         };
         hot = c;
         log("joining " + name);
-        cm.requestNetwork(r, c, ap.isEmpty() ? 60000 : 20000);
+        cm.requestNetwork(r, c, ap.isEmpty() || !prefs.getBoolean("hotok", false) ? 60000 : 20000);
     }
 
     /** The hardware address of the robot's hotspot, asked over SSH (Android tells apps only with location permission). */
@@ -246,6 +247,107 @@ public final class MainActivity extends Activity {
             c.init(javax.crypto.Cipher.DECRYPT_MODE, vault(), new javax.crypto.spec.GCMParameterSpec(128, java.util.Base64.getDecoder().decode(s[0])));
             return new String(c.doFinal(java.util.Base64.getDecoder().decode(s[1])), java.nio.charset.StandardCharsets.UTF_8);
         } catch (Exception e) { log("kept password unreadable: " + e); return ""; }
+    }
+
+    private RobotShell shell(String h) { return new RobotShell(getFilesDir(), prefs, h, prefs.getInt("sshport", 22), robotId()); }
+
+    private String asset(String name) throws Exception {
+        try (java.io.InputStream i = getAssets().open(name)) {
+            java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream(); byte[] b = new byte[8192];
+            for (int n; (n = i.read(b)) > 0; ) o.write(b, 0, n);
+            return o.toString("UTF-8");
+        }
+    }
+
+    /** Copies assets/robot_wifi.sh to the robot and runs it. The script answers first and switches a few seconds later. */
+    private String wifiScript(RobotShell s, String pre, String what) throws Exception {
+        RobotShell.Result r = s.exec("umask 077; f=/opt/go2-policy/robot_wifi.sh; cat > $f.new <<'END_OF_SCRIPT' && mv $f.new $f || exit 3\n" + asset("robot_wifi.sh") + "\nEND_OF_SCRIPT\n" + pre + "bash $f " + what, 12000);
+        if (!r.ok() || !r.out.startsWith("ok")) throw new Exception(r.out);
+        return r.out;
+    }
+
+    private static String madePassword() {
+        String abc = "abcdefghijkmnpqrstuvwxyz23456789"; StringBuilder b = new StringBuilder(); java.security.SecureRandom r = new java.security.SecureRandom();
+        for (int i = 0; i < 20; i++) b.append(abc.charAt(r.nextInt(abc.length())));
+        return b.toString();
+    }
+
+    private boolean switching;
+
+    /** At home: the robot opens its own hotspot, this phone joins it and connects. The robot returns to home Wi-Fi if no phone gets there within 3 minutes. */
+    private void robotOut(TextView msg) {
+        final String h = prefs.getString("host", "");
+        if (switching) return;
+        if (h.isEmpty() || !shell(h).installed()) { msg.setText("First open Home Wi-Fi, type the robot's address and press 'Set up this phone'"); return; }
+        switching = true;
+        msg.setText("Asking the robot to turn on its own Wi-Fi ...");
+        work.post(() -> {
+            RobotShell s = shell(h);
+            String err = null;
+            try {
+                final String pw = madePassword();
+                String[] a = wifiScript(s, "printf %s '" + pw + "' > /run/go2-wifi.pw\n", "travel").split("\\s+");
+                if (a.length != 3 || !a[2].matches("([0-9a-f]{2}:){5}[0-9a-f]{2}")) throw new Exception("unexpected answer: " + String.join(" ", a));
+                keepPassword(pw);
+                boolean same = a[1].equals(prefs.getString("hotname", "")) && a[2].equals(prefs.getString("hotap", ""));
+                SharedPreferences.Editor e = prefs.edit().putString("hotname", a[1]).putString("hotap", a[2]).putBoolean("hotmade", true).putString("travelhost", "192.168.12.1");
+                if (!same) e.remove("hotok");
+                e.apply();
+                log("robot opens its Wi-Fi " + a[1]);
+                ui.post(() -> msg.setText("The robot is switching to " + a[1] + ". In a moment Android asks to join it: allow it."));
+                ui.postDelayed(() -> {
+                    if (link != null || isDestroyed()) { switching = false; return; }
+                    join(a[1], pw, () -> confirmOut(msg), t -> { switching = false; msg.setText("This phone did not get onto the robot's Wi-Fi. The robot goes back to home Wi-Fi by itself within 3 minutes; then try again."); });
+                }, 15000);
+            } catch (Exception e) { err = String.valueOf(e.getMessage()); }
+            s.close();
+            final String t = err;
+            if (t != null) { log("robot Wi-Fi: " + t); ui.post(() -> { switching = false; msg.setText("Did not work: " + t + "\nThis needs the phone and the robot on home Wi-Fi."); }); }
+        });
+    }
+
+    private void confirmOut(TextView msg) {
+        msg.setText("On the robot's Wi-Fi. Telling the robot ...");
+        work.post(() -> {
+            String err = "";
+            for (int i = 0; i < 5; i++) {
+                RobotShell s = shell("192.168.12.1");
+                try { RobotShell.Result r = s.exec("touch /run/go2-wifi.ok", 6000); s.close(); if (r.ok()) { err = null; break; } err = r.out; }
+                catch (Exception e) { s.close(); err = String.valueOf(e.getMessage()); }
+                android.os.SystemClock.sleep(1500);
+            }
+            final String t = err;
+            ui.post(() -> {
+                switching = false;
+                if (link != null || hot == null) return;
+                if (t == null) connect(); else { unjoin(); msg.setText("On its Wi-Fi, but the robot did not answer: " + t + "\nIt goes back to home Wi-Fi by itself within 3 minutes."); }
+            });
+        });
+    }
+
+    /** Back at home: over the hotspot, tell the robot to return to home Wi-Fi. If that is out of reach the robot opens its hotspot again. */
+    private void robotHome(TextView msg) {
+        if (switching) return;
+        String name = prefs.getString("hotname", "");
+        switching = true;
+        java.util.function.Consumer<String> bad = t -> { switching = false; msg.setText(t); };
+        Runnable tell = () -> work.post(() -> {
+            RobotShell s = shell(address());
+            String err = null;
+            try { wifiScript(s, "", "home"); } catch (Exception e) { err = String.valueOf(e.getMessage()); }
+            s.close();
+            final String t = err;
+            ui.post(() -> {
+                switching = false;
+                if (t != null) { bad.accept("Did not work: " + t); return; }
+                unjoin();
+                prefs.edit().putBoolean("travel", false).apply();
+                connectScreen("The robot is going back to home Wi-Fi. Give it a minute, then press Connect. If home is out of reach it opens its own Wi-Fi again: use Travel.");
+            });
+        });
+        if (name.isEmpty()) { tell.run(); return; }
+        msg.setText("Joining " + name + " ...");
+        try { join(name, keptPassword(), tell, bad); } catch (RuntimeException e) { unjoin(); bad.accept("Could not ask Android for " + name + ": " + e.getMessage()); }
     }
 
     private boolean travelPref() { return prefs.getBoolean("travel", false); }
@@ -605,7 +707,7 @@ public final class MainActivity extends Activity {
         final boolean tr = travelPref();
         Button hb = button("Home Wi-Fi", tr ? 0xFF33485A : 0xFF2C6BA8, () -> { }), tb = button("Travel (robot's own Wi-Fi)", tr ? 0xFF2C6BA8 : 0xFF33485A, () -> { });
         v.addView(row(hb, tb));
-        v.addView(text(tr ? "The app joins the robot's hotspot by itself; Android asks you to allow it the first time. Leave the name empty if you joined it in Android's settings. Only paired phones can drive the robot until you connect in Home again. Stay within a few metres: if the link drops, it stops and stands."
+        v.addView(text(tr ? "Before you leave home: turn on the robot's Wi-Fi with the robot lying down. This app makes the password, keeps it encrypted on this phone, and joins by itself; Android asks once. Later, outside, just press Connect. Only paired phones can drive it until you connect in Home again. Stay within a few metres: if the link drops, it stops and stands."
                 : "Phone and robot on the same Wi-Fi.", 12, MUTED));
         EditText ip = field("Robot address, e.g. 192.168.1.50", address(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         EditText hn = field("Hotspot name, e.g. Go2_12345", prefs.getString("hotname", ""), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -613,9 +715,11 @@ public final class MainActivity extends Activity {
         android.widget.CheckBox keep = new android.widget.CheckBox(this);
         keep.setText("Remember password on this phone"); keep.setTextColor(MUTED); keep.setChecked(prefs.contains("hotpw"));
         final boolean auto = tr && Build.VERSION.SDK_INT >= 29;
-        if (auto) v.addView(row(hn, hp, keep));
         ip.setContentDescription("address");
-        v.addView(ip, new LinearLayout.LayoutParams(-1, px(48)));
+        LinearLayout byHand = new LinearLayout(this);
+        byHand.setOrientation(LinearLayout.VERTICAL);
+        if (auto) byHand.addView(row(hn, hp, keep));
+        byHand.addView(ip, new LinearLayout.LayoutParams(-1, px(48)));
         EditText port = field("SSH port", String.valueOf(prefs.getInt("sshport", 22)), InputType.TYPE_CLASS_NUMBER);
         EditText pw = field("Robot root password: only for 'Set up this phone', never saved", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         TextView msg = text(err, 13, AMBER);
@@ -624,23 +728,41 @@ public final class MainActivity extends Activity {
             int p; try { p = Integer.parseInt(port.getText().toString().trim()); } catch (NumberFormatException e) { p = 22; }
             prefs.edit().putString(hostKey(), ip.getText().toString().trim()).putInt("sshport", p).apply();
         };
-        hb.setOnClickListener(x -> { unjoin(); save.run(); prefs.edit().putBoolean("travel", false).apply(); connectScreen(""); });
-        tb.setOnClickListener(x -> { save.run(); prefs.edit().putBoolean("travel", true).apply(); connectScreen(""); });
+        hb.setOnClickListener(x -> { if (switching) return; unjoin(); save.run(); prefs.edit().putBoolean("travel", false).apply(); connectScreen(""); });
+        tb.setOnClickListener(x -> { if (switching) return; save.run(); prefs.edit().putBoolean("travel", true).apply(); connectScreen(""); });
         Button go = button("Connect", 0xFF1F8A7F, () -> {
+            if (switching) return;
             save.run();
             if (address().isEmpty()) { msg.setText("Type the robot's address first"); return; }
             ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(root.getWindowToken(), 0);
+            if (auto && byHand.getVisibility() == View.GONE) {  // the hotspot this app made
+                String n = prefs.getString("hotname", "");
+                if (n.isEmpty()) { msg.setText("First, at home: turn on the robot's Wi-Fi"); return; }
+                msg.setText("Joining " + n + " ...");
+                try { join(n, keptPassword(), this::connect, msg::setText); } catch (RuntimeException e) { unjoin(); msg.setText("Could not ask Android for " + n + ": " + e.getMessage()); }
+                return;
+            }
             String name = hn.getText().toString().trim();
             if (!auto || name.isEmpty()) { connect(); return; }
             String typed = hp.getText().toString(), pw1 = typed.isEmpty() ? keptPassword() : typed;
             hp.setText("");
             if (!pw1.isEmpty() && (pw1.length() < 8 || pw1.length() > 63)) { msg.setText("A Wi-Fi password has 8 to 63 characters"); return; }
             if (!keep.isChecked()) keepPassword(null); else if (!typed.isEmpty()) keepPassword(typed);
-            if (!name.equals(prefs.getString("hotname", ""))) prefs.edit().putString("hotname", name).remove("hotap").apply();
+            if (!name.equals(prefs.getString("hotname", ""))) prefs.edit().putString("hotname", name).remove("hotap").remove("hotok").apply();
             msg.setText("Joining " + name + " ... Allow it if Android asks.");
             try { join(name, pw1, this::connect, msg::setText); }
             catch (RuntimeException e) { unjoin(); msg.setText("Could not ask Android for " + name + ": " + e.getMessage()); }
         });
+        if (tr) {
+            String made = prefs.getBoolean("hotmade", false) ? prefs.getString("hotname", "") : "";
+            Button on = button("Turn on the robot's Wi-Fi", 0xFF2C6BA8, () -> { }), back = button("Robot back to home Wi-Fi", 0xFF33485A, () -> { }), other = button("Other hotspot ...", 0xFF33485A, () -> byHand.setVisibility(byHand.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
+            on.setOnClickListener(x -> robotOut(msg));
+            back.setOnClickListener(x -> robotHome(msg));
+            if (auto) v.addView(row(on, back, other)); else byHand.setVisibility(View.VISIBLE);
+            if (auto) byHand.setVisibility(View.GONE);
+            if (!made.isEmpty()) go.setText("Connect to " + made);
+        }
+        v.addView(byHand);
         v.addView(row(go));
 
         LinearLayout set = new LinearLayout(this);

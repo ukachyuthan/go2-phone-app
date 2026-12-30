@@ -6,7 +6,7 @@ export JAVA_HOME=$PWD/tools/jdk PATH=$PWD/tools/jdk/bin:$PATH
 BT=tools/sdk/build-tools/35.0.1 PLAT=tools/sdk/platforms/android-34/android.jar OUT=build
 rm -rf $OUT; mkdir -p $OUT/classes $OUT/gen $OUT/dex $OUT/lib
 $BT/aapt2 compile --dir app/res -o $OUT/res.zip
-$BT/aapt2 link -I $PLAT --manifest app/AndroidManifest.xml --java $OUT/gen --auto-add-overlay -o $OUT/base.apk $OUT/res.zip
+$BT/aapt2 link -I $PLAT --manifest app/AndroidManifest.xml --java $OUT/gen -A app/assets --auto-add-overlay -o $OUT/base.apk $OUT/res.zip
 # JSch: drop the classes for newer desktop Java and optional logging / agent backends that Android does not have
 (cd $OUT/lib && unzip -q ../../app/libs/jsch-*.jar && rm -rf META-INF module-info.class && jar cf ../jsch.jar .)
 javac -nowarn -Xlint:-options -source 11 -target 11 -classpath $PLAT:$OUT/jsch.jar -d $OUT/classes $(find app/src $OUT/gen -name '*.java')

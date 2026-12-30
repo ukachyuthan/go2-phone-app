@@ -13,4 +13,4 @@ def typ(t, s): hit(t); sh("input keyevent 123"); [sh("input keyevent 67") for _ 
 log = lambda: sh("logcat -d -t 400 | grep -iE 'WifiNetworkFactory|go2phone' | tail -12")
 if __name__ == "__main__":
     sh("am force-stop com.go2phone; am start -n com.go2phone/.MainActivity"); time.sleep(3); hit("Home Wi-Fi"); hit("Robot was reinstalled"); hit("Robot root password"); sh("input text testpass"); time.sleep(1.5); hit("Set up this phone", 5)
-    hit("Travel (robot"); find("AndroidWifi") or typ("Hotspot name", "AndroidWifi"); typ("address", "10.0.2.2"); shot("w_1"); hit("Connect", 7); shot("w_2"); print(re.findall(r'text="([^"]+)"', dump())[:12]); print(log())
+    hit("Travel (robot"); hit("Other hotspot"); find("AndroidWifi") or typ("Hotspot name", "AndroidWifi"); typ("address", "10.0.2.2"); shot("w_1"); hit("Connect", 7); shot("w_2"); print(re.findall(r'text="([^"]+)"', dump())[:12]); print(log())

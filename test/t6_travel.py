@@ -14,8 +14,8 @@ def plain(**m):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); s.sendto(json.dumps(m).encode(), ("127.0.0.1", 9100))
     try: return json.loads(s.recv(8192))["type"]
     except (OSError, ValueError): return "nothing"
-sh("am force-stop com.go2phone; am start -n com.go2phone/.MainActivity"); time.sleep(3); hit("Home Wi-Fi"); hit("Robot was reinstalled"); hit("Robot root password"); sh("input text testpass"); sh("input keyevent 4"); time.sleep(1.5); hit("Set up this phone", 5); shot("v_1")
-hit("Travel (robot"); a = find("Robot address") if "Robot address" in sh("cat /sdcard/u.xml") else find("address"); tap(*a); sh("input keyevent 123"); [sh("input keyevent 67") for _ in range(16)]; sh("input text 10.0.2.2"); sh("input keyevent 4"); time.sleep(1); shot("v_2")
+sh("pm clear com.go2phone; am start -n com.go2phone/.MainActivity"); time.sleep(3); hit("Home Wi-Fi"); hit("Robot was reinstalled"); a = find("address"); tap(*a); sh("input text 10.0.2.2"); tap(*find("22")); sh("input keyevent 123; input keyevent 67; input keyevent 67; input text 2222"); hit("Robot root password"); sh("input text testpass"); time.sleep(1.5); hit("Set up this phone", 5); shot("v_1")
+hit("Travel (robot"); hit("Other hotspot"); a = find("Robot address") if "Robot address" in sh("cat /sdcard/u.xml") else find("address"); tap(*a); sh("input keyevent 123"); [sh("input keyevent 67") for _ in range(16)]; sh("input text 10.0.2.2"); time.sleep(1); shot("v_2")
 hit("Connect", 6); check("robot locked", os.path.exists(f"{B}/pair.lock")); tap(*START); time.sleep(9); shot("v_3check"); check("an unpaired laptop gets no control", plain(cmd="hello") == "locked")
 tap(1188, 850); time.sleep(3); up(); shot("v_4walk"); push(); time.sleep(3); shot("v_5drive"); mark("thumb lifted"); ev("UP", 216, 740); time.sleep(2)
 push(); time.sleep(2); mark("Wi-Fi gone while driving"); sh("svc wifi disable; svc data disable"); time.sleep(4); shot("v_5b"); ev("UP", 216, 740); check("still standing without a link", rec()["mode"][-1] == 2); sh("svc wifi enable; svc data enable"); time.sleep(14)
