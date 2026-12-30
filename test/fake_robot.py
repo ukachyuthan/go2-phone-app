@@ -24,15 +24,20 @@ LOCO = os.path.expanduser("~/unitree-locomotion")
 PY = os.path.expanduser("~/miniconda3/envs/unitree_isaaclab/bin/python")
 SCAN = "/dev/shm/go2-height-scan"
 os.makedirs(OUT, exist_ok=True)
+BUNDLE = subprocess.run([PY, f"{LOCO}/tests/service_switch_sim.py", f"{OUT}/bundle", "--files-only"], capture_output=True, text=True, check=True).stdout.split()[-1]  # the service with the short list of policies
 keys, procs = set(), {}
+# test/out/soc = battery % to pretend (only in this temporary copy of the service)
+_f = f"{BUNDLE}/go2_policy_service.py"
+_s = open(_f).read()
+assert 'soc=round(s["soc"])' in _s
+open(_f, "w").write(_s.replace('soc=round(s["soc"])', f'soc=int(open("{OUT}/soc").read() or 0) if os.path.exists("{OUT}/soc") else round(s["soc"])'))
 
 
 def start_service():
     if procs.get("svc") and procs["svc"].poll() is None:
         return
     procs["svc"] = subprocess.Popen(
-        [PY, f"{LOCO}/deploy/robot/go2_policy_service.py", "--sim", "--policy", f"{LOCO}/go2mimic/runs/nohit5/n_04.npz",
-         "--log-dir", f"{OUT}/svc", "--max-vx", "0.5"], stdout=open(f"{OUT}/service.log", "a"), stderr=subprocess.STDOUT)
+        [PY, f"{BUNDLE}/go2_policy_service.py", "--sim", "--log-dir", f"{OUT}/svc", "--max-vx", "0.5"], env=dict(os.environ, PYTHONPATH=f"{LOCO}/source/go2_gym:{LOCO}/deploy"), stdout=open(f"{OUT}/service.log", "a"), stderr=subprocess.STDOUT)
 
 
 class Server(asyncssh.SSHServer):
@@ -85,6 +90,16 @@ async def handle(p):
             keys.add(cmd.split("ecdsa-sha2-nistp256 ")[1].split()[0])
         elif "authorized_keys" in cmd and "sed -i" in cmd:
             keys.clear()
+        elif "/sys/class/net/$i/address" in cmd:
+            p.stdout.write(b"02:15:b2:00:00:01")  # the emulator's AndroidWifi
+        elif "pair.key" in cmd:
+            if not os.path.exists(f"{BUNDLE}/pair.key"):
+                open(f"{BUNDLE}/pair.key", "w").write(os.urandom(32).hex())
+            open(f"{BUNDLE}/pair.lock", "w").close()
+            p.stdout.write(open(f"{BUNDLE}/pair.key", "rb").read())
+        elif cmd.startswith("{ rm -f /opt/go2-policy/pair.lock"):
+            if os.path.exists(f"{BUNDLE}/pair.lock"):
+                os.remove(f"{BUNDLE}/pair.lock")
         elif "systemctl start" in cmd:
             start_service()
         elif "ACTIVE" in cmd:

@@ -34,17 +34,18 @@ final class RobotShell {
 
     private final File keyFile, pubFile;
     private final SharedPreferences prefs;
-    private final String host;
+    private final String host, id;
     private final int port;
     private Session session;
 
-    RobotShell(File dir, SharedPreferences prefs, String host, int port) {
+    /** id: the address this robot was set up under. In travel mode the address differs but it must still prove to be the same robot. */
+    RobotShell(File dir, SharedPreferences prefs, String host, int port, String id) {
         keyFile = new File(dir, "robot_key");
         pubFile = new File(dir, "robot_key.pub");
-        this.prefs = prefs; this.host = host; this.port = port;
+        this.prefs = prefs; this.host = host; this.port = port; this.id = id;
     }
 
-    private String at() { return host + ":" + port; }
+    private String at() { return id + ":" + port; }
     boolean installed() { return keyFile.exists() && prefs.getBoolean("keyinstalled:" + at(), false); }
     void forgetHostKey() { prefs.edit().remove("hostkey:" + at()).apply(); }
 

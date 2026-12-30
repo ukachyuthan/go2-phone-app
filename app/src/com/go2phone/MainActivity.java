@@ -64,7 +64,7 @@ public final class MainActivity extends Activity {
     private Camera cam;
     private Stick move, turn;
     private TextView top, info, note, speedText, logText;
-    private Button startB, standB, walkB, sitB, cutB, stopB, camB, scanB;
+    private Button startB, polB, standB, walkB, sitB, cutB, stopB, camB, scanB;
     private SeekBar speed;
     private View ask, logPane;
     private int camMode = 1;  // 0 off, 1 small, 2 large
@@ -108,7 +108,7 @@ public final class MainActivity extends Activity {
         setContentView(root);
         stayOnWifi();
         connectScreen("");
-        log("Go2 Remote 0.1 on Android " + Build.VERSION.RELEASE);
+        log("Go2 Remote 0.4 on Android " + Build.VERSION.RELEASE);
     }
 
     /** The robot is on WiFi; without this, Android may send our packets over mobile data when that WiFi has no internet. */
@@ -118,9 +118,10 @@ public final class MainActivity extends Activity {
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build();
         cm.registerNetworkCallback(r, new ConnectivityManager.NetworkCallback() {
             Network cur;
-            @Override public void onAvailable(Network n) { cur = n; cm.bindProcessToNetwork(n); log("WiFi up"); }
+            @Override public void onAvailable(Network n) { home = cur = n; if (hot != null) return; cm.bindProcessToNetwork(n); log("WiFi up"); }
             @Override public void onLost(Network n) {
-                if (!n.equals(cur)) return;
+                if (n.equals(home)) home = null;
+                if (!n.equals(cur) || hot != null) return;
                 cm.bindProcessToNetwork(null);
                 say("WiFi lost: driving stopped");
                 ui.post(MainActivity.this::handsOff);
@@ -150,11 +151,148 @@ public final class MainActivity extends Activity {
 
     @Override public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (!f) handsOff(); else full(); }
     @Override public void onBackPressed() { if (link == null) super.onBackPressed(); else leave(); }
-    @Override protected void onDestroy() { disconnect(); work.getLooper().quitSafely(); super.onDestroy(); }
+    @Override protected void onDestroy() { disconnect(); unjoin(); work.getLooper().quitSafely(); super.onDestroy(); }
 
     private void full() {
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+    }
+
+    // ------------------------------------------------------------------------------------------------ home / travel
+    private boolean travel;  // fixed while connected
+    private String pairWhy = "";
+    private android.net.wifi.WifiManager.WifiLock wifiLock;
+    private String lastWarn = "";
+    private volatile ConnectivityManager.NetworkCallback hot;  // our request for the robot's hotspot, while it is wanted
+    private volatile Network home;  // the ordinary Wi-Fi, to go back to
+
+    /**
+     * Joins the robot's hotspot for this app only (the rest of the phone keeps mobile data). Android asks once per hotspot; after that it joins
+     * silently. When the hotspot is lost it is asked for again until the person leaves. It never starts any driving.
+     */
+    private void join(String name, String pw, Runnable joined, java.util.function.Consumer<String> failed) {
+        final ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        unjoin();
+        android.net.wifi.WifiNetworkSpecifier.Builder b = new android.net.wifi.WifiNetworkSpecifier.Builder().setSsid(name);
+        if (!pw.isEmpty()) b.setWpa2Passphrase(pw);
+        // Android skips its question only for one exact access point: the address the robot told us last time (learnAp)
+        final String ap = prefs.getString("hotap", "");
+        if (!ap.isEmpty()) b.setBssid(android.net.MacAddress.fromString(ap));
+        NetworkRequest r = new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).setNetworkSpecifier(b.build()).build();
+        ConnectivityManager.NetworkCallback c = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network n) {
+                if (hot != this) return;
+                cm.bindProcessToNetwork(n);
+                log("joined " + name);
+                ui.post(() -> { if (hot == this && link == null) joined.run(); });
+            }
+            @Override public void onLost(Network n) { if (hot == this) { say("robot's Wi-Fi lost: driving stopped, joining again"); ui.post(MainActivity.this::handsOff); again(); } }
+            @Override public void onUnavailable() {
+                if (hot != this) return;
+                if (link != null) { again(); return; }
+                if (!ap.isEmpty()) { prefs.edit().remove("hotap").apply(); ui.post(() -> { if (hot == this) join(name, pw, joined, failed); }); return; }  // perhaps another robot or radio: ask by name
+                ui.post(() -> { if (hot == this) { unjoin(); failed.accept("Did not join " + name + ". Is the robot on, its hotspot on and near, and the password right?"); } });
+            }
+            void again() { ui.postDelayed(() -> { if (hot == this && link != null) join(name, pw, joined, failed); }, 1000); }
+        };
+        hot = c;
+        log("joining " + name);
+        cm.requestNetwork(r, c, ap.isEmpty() ? 60000 : 20000);
+    }
+
+    /** The hardware address of the robot's hotspot, asked over SSH (Android tells apps only with location permission). */
+    private void learnAp(RobotShell s) throws Exception {
+        if (hot == null || prefs.contains("hotap")) return;
+        String r = s.exec("set -- $SSH_CONNECTION; i=$(ip -o -4 addr show | grep -F \" $3/\" | head -n 1 | awk '{print $2}'); cat /sys/class/net/$i/address", 5000).out;
+        if (r.matches("([0-9a-f]{2}:){5}[0-9a-f]{2}")) { prefs.edit().putString("hotap", r).apply(); log("hotspot address known: next time it joins without asking"); }
+    }
+
+    private void unjoin() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        ConnectivityManager.NetworkCallback c = hot;
+        hot = null;
+        if (c != null) { try { cm.unregisterNetworkCallback(c); } catch (IllegalArgumentException ignored) { } cm.bindProcessToNetwork(home); }
+    }
+
+    /** The hotspot password is kept only if the person ticks the box, encrypted with a key that cannot leave this phone. */
+    private static javax.crypto.SecretKey vault() throws Exception {
+        java.security.KeyStore k = java.security.KeyStore.getInstance("AndroidKeyStore");
+        k.load(null);
+        if (k.getKey("hotspot", null) == null) {
+            javax.crypto.KeyGenerator g = javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            g.init(new android.security.keystore.KeyGenParameterSpec.Builder("hotspot", android.security.keystore.KeyProperties.PURPOSE_ENCRYPT | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes("GCM").setEncryptionPaddings("NoPadding").build());
+            g.generateKey();
+        }
+        return (javax.crypto.SecretKey) k.getKey("hotspot", null);
+    }
+
+    private void keepPassword(String pw) {
+        try {
+            if (pw == null) { prefs.edit().remove("hotpw").apply(); return; }
+            javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(javax.crypto.Cipher.ENCRYPT_MODE, vault());
+            java.util.Base64.Encoder e = java.util.Base64.getEncoder();
+            prefs.edit().putString("hotpw", e.encodeToString(c.getIV()) + ":" + e.encodeToString(c.doFinal(pw.getBytes(java.nio.charset.StandardCharsets.UTF_8)))).apply();
+        } catch (Exception e) { log("password not kept: " + e); }
+    }
+
+    private String keptPassword() {
+        try {
+            String[] s = prefs.getString("hotpw", "").split(":");
+            if (s.length != 2) return "";
+            javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(javax.crypto.Cipher.DECRYPT_MODE, vault(), new javax.crypto.spec.GCMParameterSpec(128, java.util.Base64.getDecoder().decode(s[0])));
+            return new String(c.doFinal(java.util.Base64.getDecoder().decode(s[1])), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) { log("kept password unreadable: " + e); return ""; }
+    }
+
+    private boolean travelPref() { return prefs.getBoolean("travel", false); }
+    private String hostKey() { return travelPref() ? "travelhost" : "host"; }
+    private String address() { return prefs.getString(hostKey(), travelPref() ? "192.168.12.1" : ""); }
+    /** The address the robot was set up under: its SSH identity must be the same one in travel mode. */
+    private String robotId() { String h = prefs.getString("host", ""); return h.isEmpty() ? address() : h; }
+
+    /** Travel: lock the robot to signed packets and fetch the key. Runs on the SSH thread. */
+    private void pair(PolicyLink l, RobotShell s) throws Exception {
+        if (l.keyed()) return;
+        try {
+            RobotShell.Result r = s.exec("cd /opt/go2-policy || exit 3; grep -q pair.lock go2_policy_service.py || { echo 'its software is too old for Travel: it needs the update from the laptop'; exit 4; }; umask 077; "
+                    + "[ -s pair.key ] || { head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \\n' > pair.tmp && mv pair.tmp pair.key; }; touch pair.lock && sync && cat pair.key", 8000);
+            if (!r.ok() || !r.out.matches("[0-9a-f]{64}")) throw new Exception(r.ok() ? "the robot's pairing key is damaged" : r.out);
+            l.key(PolicyLink.hex(r.out));
+            pairWhy = "";
+            log("travel: the robot now listens only to paired phones");
+        } catch (Exception e) { pairWhy = String.valueOf(e.getMessage()); throw e; }
+    }
+
+    private int rssi() {
+        int r = ((android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE)).getConnectionInfo().getRssi();
+        return r < 0 && r > -120 ? r : 0;  // 0 = unknown
+    }
+
+    /** What is wrong for a walk right now, worst first; "" = nothing. */
+    private String travelWarning() {
+        JSONObject s = link.status();
+        int soc = link.alive() ? s.optInt("soc", 100) : 100, r = rssi();
+        if (soc <= 15) return "BATTERY " + soc + "%: sit it down now and carry it";
+        if (r != 0 && r <= -78) return "SIGNAL VERY WEAK: walk up to the robot";
+        if (soc <= 30) return "Battery " + soc + "%: head home";
+        if (r != 0 && r <= -70 || feed != null && feed.rttMs > 150) return "Signal getting weak: stay closer";
+        return "";
+    }
+
+    private String line(boolean ok, String s) { return (ok ? "✓ " : "✗ ") + s + "\n"; }
+
+    private String walkCheck() {
+        JSONObject s = link.status();
+        int soc = s.optInt("soc", -1), r = rssi();
+        boolean rtt = feed != null && feed.rttMs < 150;
+        return "Before the walk\n" + line(link.keyed(), "only paired phones can drive it") + line(soc >= 50, "battery " + (soc < 0 ? "unknown" : soc + "%") + (soc >= 50 ? "" : " (want 50% or more)"))
+                + line(s.has("map") && s.isNull("map"), "LiDAR map " + (s.isNull("map") ? "ok" : s.optString("map")))
+                + line(rtt && (r == 0 || r > -70), "link " + (feed == null || Float.isNaN(feed.rttMs) ? "not measured" : Math.round(feed.rttMs) + " ms") + (r == 0 ? "" : ", signal " + r + " dBm"))
+                + "Policy: " + s.optString("policy", "–") + ". No stairs or curbs.\n\n";
     }
 
     // ------------------------------------------------------------------------------------------------ driving
@@ -210,7 +348,13 @@ public final class MainActivity extends Activity {
     /** Starts our service if needed (that alone moves nothing), checks that the robot lies down, asks, takes over the motors. */
     private void start() {
         if (starting || link == null) return;
-        if (link.alive()) { askTakeover(); return; }
+        withService(this::askTakeover);
+    }
+
+    /** Starts our service if it is not running (that alone moves nothing), then goes on. */
+    private void withService(Runnable then) {
+        if (starting || link == null) return;
+        if (link.alive()) { then.run(); return; }
         if (!ssh.installed()) { say("our service is not running, and this phone has no key to start it: Leave, then 'Set up this phone'"); return; }
         starting = true;
         say("starting our service on the robot ...");
@@ -218,14 +362,87 @@ public final class MainActivity extends Activity {
         work.post(() -> {
             String why = null;
             try {
+                if (travel) pair(l, ssh);  // locked before it can be driven
                 RobotShell.Result r = ssh.exec("[ -f /etc/systemd/system/go2-policy.service ] || { echo 'go2-policy is not installed on this robot'; exit 3; }; systemctl start go2-policy", 15000);
                 if (!r.ok()) why = r.out;
                 for (int i = 0; why == null && !l.alive() && i < 60; i++) SystemClock.sleep(250);
                 if (why == null && !l.alive()) why = "it started but does not answer on UDP 9100";
             } catch (Exception e) { why = String.valueOf(e.getMessage()); }
             final String w = why;
-            ui.post(() -> { starting = false; if (l != link) return; if (w != null) say("could not start our service: " + w); else askTakeover(); });
+            ui.post(() -> { starting = false; if (l != link) return; if (w != null) say("could not start our service: " + w); else then.run(); });
         });
+    }
+
+    // ------------------------------------------------------------------------------------------------ which policy
+    private LinearLayout polPane, polList;
+    private TextView polWhy;
+    private String polShown = "";
+    private long polSince;
+
+    private void togglePolicies() {
+        if (polPane != null) { stage.removeView(polPane); polPane = null; return; }
+        if (link.ours() && (link.mode().equals("WALK") || link.mode().equals("STAND_UP"))) { say("Sit first: the policy changes only while the robot lies down"); return; }
+        withService(this::openPolicies);
+    }
+
+    private void openPolicies() {
+        if (stage == null || polPane != null) return;
+        ask(null, null, null);
+        handsOff();
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+        v.setBackground(round(0xF51B232B, px(12)));
+        v.setPadding(px(14), px(8), px(14), px(10));
+        v.setClickable(true);
+        LinearLayout h = new LinearLayout(this);
+        TextView t = text("Walking policy", 16, TEXT); t.setTypeface(Typeface.DEFAULT_BOLD);
+        h.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
+        h.addView(button("Close", 0xFF33485A, this::togglePolicies), new LinearLayout.LayoutParams(px(80), px(36)));
+        v.addView(h);
+        polWhy = text("asking the robot ...", 13, AMBER);
+        v.addView(polWhy);
+        polList = new LinearLayout(this);
+        polList.setOrientation(LinearLayout.VERTICAL);
+        ScrollView s = new ScrollView(this);
+        s.addView(polList);
+        v.addView(s, new LinearLayout.LayoutParams(-1, -2));
+        polShown = ""; link.policies = null; polSince = SystemClock.elapsedRealtime();
+        polPane = v;
+        stage.addView(v, new FrameLayout.LayoutParams(px(440), -2, Gravity.CENTER));
+        ui.removeCallbacks(polTick); polTick.run();
+    }
+
+    private final Runnable polTick = new Runnable() {
+        public void run() {
+            if (polPane == null || link == null) return;
+            link.cmd("policies");
+            fillPolicies();
+            ui.postDelayed(this, 400);
+        }
+    };
+
+    private void fillPolicies() {
+        JSONObject m = link.policies;
+        if (!link.alive()) { polWhy.setText("no link to the robot"); return; }
+        if (m == null) { if (SystemClock.elapsedRealtime() - polSince > 3000) polWhy.setText("The robot's software is too old for this: it needs the update from the laptop"); return; }
+        String why = m.optString("why");
+        String msg = link.status().optString("msg");
+        polWhy.setText(!why.isEmpty() ? why : msg.startsWith("policy not changed") ? msg : "Tap one to use it. The robot stays lying down. The pinned laptop app uses the same one.");
+        if (m.toString().equals(polShown)) return;
+        polShown = m.toString();
+        polList.removeAllViews();
+        JSONArray l = m.optJSONArray("list");
+        for (int i = 0; l != null && i < l.length(); i++) {
+            JSONObject c = l.optJSONObject(i);
+            final String name = c.optString("name"), file = c.optString("file");
+            boolean now = file.equals(m.optString("now"));
+            Button b = button(name + (now ? "   ✓ in use" : ""), now ? 0xFF1F8A7F : 0xFF2C6BA8, () -> { log("policy asked: " + name); say("changing to " + name + " ..."); link.usePolicy(file); });
+            b.setEnabled(!now && why.isEmpty()); b.setAlpha(now || why.isEmpty() ? 1 : .35f);
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, px(40)); p.topMargin = px(8);
+            polList.addView(b, p);
+            polList.addView(text(c.optString("note"), 11.5f, MUTED));
+        }
+        if (l == null || l.length() == 0) polList.addView(text("There is no list on the robot yet.", 13, TEXT));
     }
 
     private boolean lyingNow() { return link.fresh() && link.status().optBoolean("lying", false) && link.status().optInt("age_ms", 9999) < 500; }
@@ -234,7 +451,7 @@ public final class MainActivity extends Activity {
         if (link.owner().equals("ours")) return;
         if (!link.status().has("lying")) { say("no robot state yet: try again in a moment"); return; }
         if (!lyingNow()) { say("not started: the robot is not lying down (legs not folded). Lay it down first, then Start"); return; }
-        ask("Robot is lying down. Start gives its motors to our policy; it stays down until you press Stand.\n\nAt least 1 m clear around it, nobody touching it?", "Clear: start", () -> {
+        ask((travel ? walkCheck() : "") + "Robot is lying down. Start gives its motors to our policy; it stays down until you press Stand.\n\nAt least 1 m clear around it, nobody touching it?", "Clear: start", () -> {
             if (!lyingNow()) { say("not started: the robot is no longer lying down"); return; }
             say("taking over the motors");
             link.cmd("takeover");
@@ -261,7 +478,7 @@ public final class MainActivity extends Activity {
         ui.postDelayed(() -> leaveWhenDown(until), 200);
     }
 
-    private void disconnectToStart() { disconnect(); connectScreen(""); }
+    private void disconnectToStart() { disconnect(); unjoin(); connectScreen(""); }
 
     private void disconnect() {
         handsOff();
@@ -269,7 +486,8 @@ public final class MainActivity extends Activity {
         if (cam != null) cam.close();
         if (link != null) { final PolicyLink l = link; ui.postDelayed(l::close, 150); log("disconnected"); }  // lets the last zero out
         if (ssh != null) { final RobotShell s = ssh; new Thread(s::close).start(); }
-        link = null; feed = null; cam = null; ssh = null; move = turn = null; map = null; ask = null; logPane = null;
+        if (wifiLock != null) { wifiLock.release(); wifiLock = null; }
+        link = null; feed = null; cam = null; ssh = null; move = turn = null; map = null; ask = null; logPane = null; polPane = null;
     }
 
     // ------------------------------------------------------------------------------------------------ status -> screen
@@ -301,9 +519,9 @@ public final class MainActivity extends Activity {
         String mode = link.mode(), fault = s.isNull("fault") ? "" : s.optString("fault");
         if (alive != wasAlive) { log(alive ? "service answers" : "service link lost"); wasAlive = alive; }
 
-        String who = !alive ? (link.error.isEmpty() ? "our service is not answering" : "no link: " + link.error)
+        String who = !alive ? (link.error.isEmpty() ? link.lockedOut ? "robot is in Travel mode: set up this phone, then connect again" : travel && !pairWhy.isEmpty() ? "not paired: " + pairWhy : "our service is not answering" : "no link: " + link.error)
                 : ours ? "OUR POLICY  ·  " + mode : link.owner().equals("busy") ? "taking over ..." : s.optBoolean("lying") ? "ready: lying down, press Start" : "not ours yet: lay the robot down, then Start";
-        top.setText(who + (stopping ? "  ·  STOPPING" : "") + (alive && s.optBoolean("sim") ? "  ·  SIMULATION" : ""));
+        top.setText((travel ? "TRAVEL  ·  " : "") + who + (stopping ? "  ·  STOPPING" : "") + (alive && s.optBoolean("sim") ? "  ·  SIMULATION" : ""));
         top.setTextColor(!alive || !fault.isEmpty() ? 0xFFFF7B7B : ours ? TEAL : TEXT);
 
         MapFeed.Frame fr = feed == null ? null : feed.frame;
@@ -326,10 +544,17 @@ public final class MainActivity extends Activity {
         info.setText(b);
 
         if (cam != null) cam.setAlpha(now - cam.tFrame < 1000 ? 1 : .2f);  // a frozen picture must not look live
-        String msg = now - tNote < 6000 ? noteText : alive ? s.optString("msg") : noteText;
+        String warn = travel ? travelWarning() : "";
+        if (!warn.equals(lastWarn)) {
+            if (!warn.isEmpty()) { log("warning: " + warn); root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); }
+            lastWarn = warn;
+        }
+        String msg = !warn.isEmpty() && now - tNote >= 2500 ? warn : now - tNote < 6000 ? noteText : alive ? s.optString("msg") : noteText;
         note.setText(msg);
         note.setVisibility(msg.isEmpty() ? View.GONE : View.VISIBLE);
 
+        polB.setText(alive ? "Policy: " + s.optString("policy", "–") : "Policy");
+        if (polPane != null && ours && (mode.equals("WALK") || mode.equals("STAND_UP"))) togglePolicies();  // never over the map while it is up
         on(startB, !starting && !ours && !(alive && link.owner().equals("busy")));
         on(standB, ours && !stopping && (mode.equals("PASSIVE") || mode.equals("DAMPING") || mode.equals("SIT")));
         on(walkB, ours && !stopping && (mode.equals("STAND_UP") || mode.equals("WALK")));
@@ -377,7 +602,18 @@ public final class MainActivity extends Activity {
         v.setPadding(px(24), px(16), px(24), px(16));
         v.addView(text("Go2 Remote", 24, TEXT));
         v.addView(text("Our walking policy, our map. Connecting does not move the robot.", 13, MUTED));
-        EditText ip = field("Robot address, e.g. 192.168.1.50", prefs.getString("host", ""), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        final boolean tr = travelPref();
+        Button hb = button("Home Wi-Fi", tr ? 0xFF33485A : 0xFF2C6BA8, () -> { }), tb = button("Travel (robot's own Wi-Fi)", tr ? 0xFF2C6BA8 : 0xFF33485A, () -> { });
+        v.addView(row(hb, tb));
+        v.addView(text(tr ? "The app joins the robot's hotspot by itself; Android asks you to allow it the first time. Leave the name empty if you joined it in Android's settings. Only paired phones can drive the robot until you connect in Home again. Stay within a few metres: if the link drops, it stops and stands."
+                : "Phone and robot on the same Wi-Fi.", 12, MUTED));
+        EditText ip = field("Robot address, e.g. 192.168.1.50", address(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        EditText hn = field("Hotspot name, e.g. Go2_12345", prefs.getString("hotname", ""), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        EditText hp = field(prefs.contains("hotpw") ? "Password: remembered" : "Hotspot password", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        android.widget.CheckBox keep = new android.widget.CheckBox(this);
+        keep.setText("Remember password on this phone"); keep.setTextColor(MUTED); keep.setChecked(prefs.contains("hotpw"));
+        final boolean auto = tr && Build.VERSION.SDK_INT >= 29;
+        if (auto) v.addView(row(hn, hp, keep));
         ip.setContentDescription("address");
         v.addView(ip, new LinearLayout.LayoutParams(-1, px(48)));
         EditText port = field("SSH port", String.valueOf(prefs.getInt("sshport", 22)), InputType.TYPE_CLASS_NUMBER);
@@ -386,13 +622,24 @@ public final class MainActivity extends Activity {
 
         Runnable save = () -> {
             int p; try { p = Integer.parseInt(port.getText().toString().trim()); } catch (NumberFormatException e) { p = 22; }
-            prefs.edit().putString("host", ip.getText().toString().trim()).putInt("sshport", p).apply();
+            prefs.edit().putString(hostKey(), ip.getText().toString().trim()).putInt("sshport", p).apply();
         };
+        hb.setOnClickListener(x -> { unjoin(); save.run(); prefs.edit().putBoolean("travel", false).apply(); connectScreen(""); });
+        tb.setOnClickListener(x -> { save.run(); prefs.edit().putBoolean("travel", true).apply(); connectScreen(""); });
         Button go = button("Connect", 0xFF1F8A7F, () -> {
             save.run();
-            if (prefs.getString("host", "").isEmpty()) { msg.setText("Type the robot's address first"); return; }
+            if (address().isEmpty()) { msg.setText("Type the robot's address first"); return; }
             ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(root.getWindowToken(), 0);
-            connect();
+            String name = hn.getText().toString().trim();
+            if (!auto || name.isEmpty()) { connect(); return; }
+            String typed = hp.getText().toString(), pw1 = typed.isEmpty() ? keptPassword() : typed;
+            hp.setText("");
+            if (!pw1.isEmpty() && (pw1.length() < 8 || pw1.length() > 63)) { msg.setText("A Wi-Fi password has 8 to 63 characters"); return; }
+            if (!keep.isChecked()) keepPassword(null); else if (!typed.isEmpty()) keepPassword(typed);
+            if (!name.equals(prefs.getString("hotname", ""))) prefs.edit().putString("hotname", name).remove("hotap").apply();
+            msg.setText("Joining " + name + " ... Allow it if Android asks.");
+            try { join(name, pw1, this::connect, msg::setText); }
+            catch (RuntimeException e) { unjoin(); msg.setText("Could not ask Android for " + name + ": " + e.getMessage()); }
         });
         v.addView(row(go));
 
@@ -420,11 +667,11 @@ public final class MainActivity extends Activity {
     private interface Job { void run(RobotShell s) throws Exception; }
 
     private void key(TextView msg, String busy, String done, Job j) {
-        String h = prefs.getString("host", "");
+        String h = address();
         if (h.isEmpty()) { msg.setText("Type the robot's address first"); return; }
         msg.setText(busy);
         ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(root.getWindowToken(), 0);
-        RobotShell s = new RobotShell(getFilesDir(), prefs, h, prefs.getInt("sshport", 22));
+        RobotShell s = new RobotShell(getFilesDir(), prefs, h, prefs.getInt("sshport", 22), robotId());
         work.post(() -> {
             String r;
             try { j.run(s); r = done; } catch (Exception e) { r = "Did not work: " + (e.getMessage() == null ? e.toString() : e.getMessage()); }
@@ -436,18 +683,30 @@ public final class MainActivity extends Activity {
     }
 
     private void connect() {
-        host = prefs.getString("host", "");
+        host = address();
+        travel = travelPref(); pairWhy = ""; lastWarn = "";
+        if (travel) {  // no Wi-Fi power saving: it adds delay and drops
+            wifiLock = ((android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE)).createWifiLock(
+                    Build.VERSION.SDK_INT >= 29 ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "go2:travel");
+            wifiLock.acquire();
+        }
         activeFile = "";
         lastMsg = lastState = lastFault = lastMap = ""; wasAlive = false; noteText = ""; starting = false;
-        log("connecting to " + host);
-        link = new PolicyLink(host, this::onStatus);
-        ssh = new RobotShell(getFilesDir(), prefs, host, prefs.getInt("sshport", 22));
+        log("connecting to " + host + (travel ? " (travel)" : ""));
+        link = new PolicyLink(host, travel, this::onStatus);
+        ssh = new RobotShell(getFilesDir(), prefs, host, prefs.getInt("sshport", 22), robotId());
         driveScreen();
         if (ssh.installed()) {
             feed = new MapFeed(ssh, this::log);
             map.feed = feed;
             final RobotShell s = ssh;
+            final PolicyLink l0 = link;
+            final boolean tr = travel;
             work.post(() -> {
+                try {
+                    if (tr) { pair(l0, s); learnAp(s); }
+                    else s.exec("rm -f /opt/go2-policy/pair.lock", 8000);  // back home: the laptop apps may drive again
+                } catch (Exception e) { say((tr ? "travel mode not ready: " : "could not end travel mode: ") + e.getMessage()); }
                 try {  // which network file our service loads (use_policy.sh)
                     RobotShell.Result r = s.exec("cat /opt/go2-policy/ACTIVE 2>/dev/null || echo policy.npz; systemctl is-active go2-policy go2-lidar-sidecar | tr '\\n' ' '", 8000);
                     String[] l = r.out.split("\n");
@@ -517,6 +776,8 @@ public final class MainActivity extends Activity {
             return true;
         });
         side.addView(stopB, new LinearLayout.LayoutParams(-1, 0, 1));
+        polB = button("Policy", 0xFF33485A, this::togglePolicies);
+        polB.setTextSize(13);
         startB = button("Start", 0xFF1F8A7F, this::start);
         standB = button("Stand", 0xFF2C6BA8, this::askStand);
         walkB = button("Walk", 0xFF2C6BA8, () -> { log("Walk"); sendLimits(); link.cmd("walk"); });
@@ -528,8 +789,8 @@ public final class MainActivity extends Activity {
         scanB = button("Policy view", 0xFF33485A, () -> { map.showScan = !map.showScan; scanB.setAlpha(map.showScan ? 1 : .5f); });
         Button logB = button("Log", 0xFF33485A, this::toggleLog), clr = button("Clear map", 0xFF33485A, () -> { if (feed != null) feed.clear(); }), bye = button("Leave", 0xFF33485A, this::leave);
         for (Button b : new Button[]{camB, scanB, logB, clr, bye}) b.setTextSize(12);
-        LinearLayout[] R = {row(startB, standB), row(walkB, sitB), row(cutB), row(camB, scanB), row(logB, clr, bye)};
-        for (int i = 0; i < R.length; i++) { LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, px(i < 2 ? 44 : 34)); p.topMargin = px(7); side.addView(R[i], p); for (int j = 0; j < R[i].getChildCount(); j++) R[i].getChildAt(j).getLayoutParams().height = -1; }
+        LinearLayout[] R = {row(polB), row(startB, standB), row(walkB, sitB), row(cutB), row(camB, scanB), row(logB, clr, bye)};
+        for (int i = 0; i < R.length; i++) { LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, px(i == 1 || i == 2 ? 44 : 34)); p.topMargin = px(7); side.addView(R[i], p); for (int j = 0; j < R[i].getChildCount(); j++) R[i].getChildAt(j).getLayoutParams().height = -1; }
         all.addView(side, new LinearLayout.LayoutParams(px(186), -1));
         layoutCam();
         sendLimits();

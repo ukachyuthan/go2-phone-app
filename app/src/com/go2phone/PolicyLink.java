@@ -22,6 +22,69 @@ final class PolicyLink {
     private static final long DRIVE_MAX_AGE_MS = 120;
 
     interface Listener { void onStatus(JSONObject s); }
+    /** The robot's short list of policies (answer to "policies"), null until it answered. */
+    volatile JSONObject policies;
+
+    // ---- travel mode: every packet both ways is signed with the robot's pairing key (Pairing in go2_policy_service.py)
+    private final boolean travel;
+    private volatile byte[] key;
+    private volatile byte[] nonce;  // drawn by the service at every start
+    private final byte[] sid = new byte[8];
+    private long nOut, nIn;
+    /** Home mode, but the robot only listens to a signed link. */
+    volatile boolean lockedOut;
+
+    void key(byte[] k) { key = k; }
+    boolean keyed() { return key != null; }
+
+    private static byte[] mac(byte[] key, char way, byte[] nonce, byte[] d, int len) throws Exception {
+        javax.crypto.Mac m = javax.crypto.Mac.getInstance("HmacSHA256");
+        m.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
+        m.update((byte) way); m.update(nonce); m.update(d, 4, 16); m.update(d, 36, len - 36);
+        return java.util.Arrays.copyOf(m.doFinal(), 16);
+    }
+
+    /** The bytes to send, or null: in travel mode only hello and sit may go out unsigned. */
+    private byte[] seal(byte[] b) throws Exception {
+        if (!travel) return b;
+        byte[] k = key, n = nonce;
+        if (k == null || n == null) { String s = new String(b, StandardCharsets.UTF_8); return s.contains("\"hello\"") || s.contains("\"sit\"") ? b : null; }
+        byte[] d = new byte[36 + b.length];
+        java.nio.ByteBuffer.wrap(d).put(new byte[]{'G', '2', 'S', '1'}).put(sid).putLong(++nOut);
+        System.arraycopy(b, 0, d, 36, b.length);
+        System.arraycopy(mac(k, 'p', n, d, d.length), 0, d, 20, 16);
+        return d;
+    }
+
+    /** The JSON of a received packet, or null if it must not be believed. */
+    private JSONObject open(byte[] d, int len) throws Exception {
+        if (len >= 36 && d[0] == 'G' && d[1] == '2' && d[2] == 'S' && d[3] == '1') {
+            byte[] k = key, n = nonce;
+            long c = java.nio.ByteBuffer.wrap(d, 12, 8).getLong();
+            if (!travel || k == null || n == null || c <= nIn) return null;
+            if (!java.security.MessageDigest.isEqual(mac(k, 'r', n, d, len), java.util.Arrays.copyOfRange(d, 20, 36))) return null;
+            nIn = c;
+            return new JSONObject(new String(d, 36, len - 36, StandardCharsets.UTF_8));
+        }
+        JSONObject m = new JSONObject(new String(d, 0, len, StandardCharsets.UTF_8));
+        if (m.optString("type").equals("locked")) {
+            if (!travel) { lockedOut = true; return null; }
+            String h = m.optString("nonce");
+            if (!h.matches("[0-9a-f]{32}")) return null;
+            byte[] n = hex(h);
+            if (!java.util.Arrays.equals(n, nonce)) { nIn = 0; nonce = n; }
+            return null;
+        }
+        if (travel) return null;
+        lockedOut = false;
+        return m;
+    }
+
+    static byte[] hex(String h) {
+        byte[] b = new byte[h.length() / 2];
+        for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(h.substring(2 * i, 2 * i + 2), 16);
+        return b;
+    }
 
     private final String host;
     private final Listener listener;
@@ -37,8 +100,10 @@ final class PolicyLink {
     private boolean fellBack;
     volatile String error = "";
 
-    PolicyLink(String host, Listener l) {
+    PolicyLink(String host, boolean travel, Listener l) {
         this.host = host;
+        this.travel = travel;
+        new java.security.SecureRandom().nextBytes(sid);
         listener = l;
         Thread tx = new Thread(this::txLoop, "policy-tx");
         tx.setPriority(Thread.MAX_PRIORITY);
@@ -59,6 +124,9 @@ final class PolicyLink {
     boolean stopping() { return stopping; }
 
     void cmd(String c) { queue.add("{\"cmd\":\"" + c + "\"}"); }
+
+    /** Asks for another policy. The robot decides: only lying down with relaxed motors, only from its list. */
+    void usePolicy(String file) { queue.add("{\"cmd\":\"use_policy\",\"file\":" + JSONObject.quote(file) + "}"); }
 
     void limits(double vx, double vy, double wz) {
         queue.add(String.format(Locale.US, "{\"cmd\":\"limits\",\"vx\":%.3f,\"vy\":%.3f,\"wz\":%.3f}", vx, vy, wz));
@@ -147,7 +215,8 @@ final class PolicyLink {
     }
 
     private void send(InetAddress a, String m) throws Exception {
-        byte[] b = m.getBytes(StandardCharsets.UTF_8);
+        byte[] b = seal(m.getBytes(StandardCharsets.UTF_8));
+        if (b == null) return;
         sock.send(new DatagramPacket(b, b.length, a, PORT));
     }
 
@@ -159,12 +228,13 @@ final class PolicyLink {
             try {
                 DatagramPacket p = new DatagramPacket(buf, buf.length);
                 s.receive(p);
-                JSONObject m = new JSONObject(new String(buf, 0, p.getLength(), StandardCharsets.UTF_8));
+                JSONObject m = open(buf, p.getLength());
+                if (m == null) continue;
                 if (m.optString("type").equals("status")) {
                     status = m;
                     tStatus = SystemClock.elapsedRealtime();
                     listener.onStatus(m);
-                }
+                } else if (m.optString("type").equals("policies")) policies = m;
             } catch (Exception e) {
                 if (closed) return;
                 SystemClock.sleep(20);

@@ -1,6 +1,6 @@
 """Drives the app's real UI in the emulator against go2_policy_service.py --sim and checks the service's own 50 Hz recording."""
-import glob, subprocess, sys, time, numpy as np
-A = ["adb", "-s", "emulator-5580", "shell"]
+import glob, os, subprocess, sys, time, numpy as np
+A = ["adb", "-s", os.environ.get("DEVICE", "127.0.0.1:5621"), "shell"]
 def sh(c): return subprocess.run(A + [c], capture_output=True, text=True).stdout
 def tap(x, y): sh(f"input tap {x} {y}")
 def ev(k, x, y): sh(f"input motionevent {k} {x} {y}")
