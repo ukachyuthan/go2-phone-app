@@ -138,6 +138,13 @@ final class PolicyLink {
         drive = String.format(Locale.US, "{\"cmd\":\"drive\",\"vx\":%.3f,\"vy\":%.3f,\"wz\":%.3f}", vx, vy, wz);
     }
 
+    /** Low body and held moves: like drive, only the newest is kept and an old one is thrown away. n = the clock at the press, so repeats start nothing twice. */
+    private volatile String low, held;
+    private volatile long tLow, tHeld;
+    void low(boolean down, long n) { tLow = SystemClock.elapsedRealtime(); low = "{\"cmd\":\"low\",\"depth\":" + (down ? 1 : 0) + ",\"n\":" + n + "}"; }
+    /** what = "\"look\",\"option\":10" and so on, or "null" = end. */
+    void held(String what, long n) { tHeld = SystemClock.elapsedRealtime(); held = "{\"cmd\":\"ask\",\"what\":" + what + ",\"n\":" + n + "}"; }
+
     /** Finger off, or the screen is gone: one explicit zero, then silence. */
     void driveZero() {
         drive = null;
@@ -201,6 +208,9 @@ final class PolicyLink {
                     drive = null;
                     if (!stopping && SystemClock.elapsedRealtime() - tDrive < DRIVE_MAX_AGE_MS) send(addr, d);
                 }
+                String lo = low, he = held;
+                if (lo != null) { low = null; if (!stopping && SystemClock.elapsedRealtime() - tLow < DRIVE_MAX_AGE_MS) send(addr, lo); }
+                if (he != null) { held = null; if (!stopping && SystemClock.elapsedRealtime() - tHeld < DRIVE_MAX_AGE_MS) send(addr, he); }
                 error = "";
             } catch (InterruptedException e) {
                 return;

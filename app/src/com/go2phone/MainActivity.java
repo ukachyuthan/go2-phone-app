@@ -111,7 +111,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(installs, inst, RECEIVER_NOT_EXPORTED); else registerReceiver(installs, inst);
         connectScreen("");
         checkUpdate(false);
-        log("Go2 Remote 0.6 on Android " + Build.VERSION.RELEASE);
+        log("Go2 Remote 0.7 on Android " + Build.VERSION.RELEASE);
     }
 
     /** The robot is on WiFi; without this, Android may send our packets over mobile data when that WiFi has no internet. */
@@ -143,6 +143,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         handsOff();  // before anything else
+        endMove();
         resumed = false;
         if (link != null && link.ours() && link.mode().equals("WALK")) log("app left the screen: driving stopped, the robot stands");
         ui.removeCallbacks(tick);
@@ -152,7 +153,7 @@ public final class MainActivity extends Activity {
         super.onPause();
     }
 
-    @Override public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (!f) handsOff(); else full(); }
+    @Override public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (!f) { handsOff(); endMove(); } else full(); }
     @Override public void onBackPressed() { if (link == null) super.onBackPressed(); else leave(); }
     @Override protected void onDestroy() { unregisterReceiver(installs); disconnect(); unjoin(); work.getLooper().quitSafely(); super.onDestroy(); }
 
@@ -513,6 +514,73 @@ public final class MainActivity extends Activity {
         }
     };
 
+    // ------------------------------------------------------------------------------------------------ low body, look, shake, step
+    /** needs (in the robot's "can" list), label, request, what to tell the person. Left / right are the ROBOT's own. */
+    private static final String[][] MOVES = {
+            {"look", "Look up", "\"look\",\"option\":10", ""}, {"look", "Look down", "\"look\",\"option\":-10", ""},
+            {"shake", "Shake left", "\"shake\",\"option\":\"left\"", ""}, {"shake", "Shake right", "\"shake\",\"option\":\"right\"", ""},
+            {"cross", "Step 1", "\"cross\",\"option\":1", "Step 1 is on: push the stick sideways"}, {"cross", "Step 2", "\"cross\",\"option\":2", "Step 2 is on: push the stick sideways"}};
+    private LinearLayout moveRow;
+    private Button lowB;
+    private final Button[] moveB = new Button[MOVES.length];
+    private int asked = -1, endLeft;  // the move being held by the app, and how often its end is still to be sent
+    private long nAsk, tAsk, nLow, tLowAsk;
+    private boolean lowAsk;
+
+    /** Later than every press before, even if the phone's clock is set back. */
+    private long press() { return Math.max(System.currentTimeMillis(), Math.max(nAsk, nLow) + 1); }
+
+    private void askLow() {
+        if (!canDrive()) return;
+        endMove();
+        lowAsk = link.status().optDouble("low_want", 0) <= 0;
+        nLow = press(); tLowAsk = SystemClock.elapsedRealtime();
+        log(lowAsk ? "Go low" : "Stand tall");
+        link.low(lowAsk, nLow);
+    }
+
+    /** One tap starts a move, the same button (now "End") ends it. The app repeats it meanwhile: if the app or the link dies, the robot ends it by itself after 1 s. */
+    private void askMove(int i) {
+        if (asked == i) { endMove(); return; }
+        if (!canDrive()) return;
+        if (i < 4 && (move.held || turn.held)) { say("Lift your thumb off the stick first"); return; }
+        asked = i; endLeft = 0; nAsk = press(); tAsk = SystemClock.elapsedRealtime();
+        if (MOVES[i][3].isEmpty()) log(MOVES[i][1]); else say(MOVES[i][3]);
+        link.held(MOVES[i][2], nAsk);
+    }
+
+    private void endMove() {
+        if (asked < 0) return;
+        log("End: " + MOVES[asked][1]);
+        asked = -1; nAsk = press(); endLeft = 3;
+        if (link != null) link.held("null", nAsk);
+    }
+
+    /** Every 0.1 s, on the UI thread on purpose, like driving. */
+    private void moveTick(JSONObject s) {
+        long now = SystemClock.elapsedRealtime();
+        boolean d = canDrive();
+        if (nLow > s.optLong("n_low", Long.MAX_VALUE) && now - tLowAsk < 1000 && d) link.low(lowAsk, nLow);  // until the robot has it
+        if (asked >= 0 && (!resumed || !power.isInteractive() || !d)) endMove();
+        else if (asked >= 0 && now - tAsk > 1000 && s.isNull("doing")) { log("the robot ended or refused: " + MOVES[asked][1]); asked = -1; }
+        else if (asked >= 0) link.held(MOVES[asked][2], nAsk);
+        else if (endLeft > 0) { endLeft--; link.held("null", nAsk); }
+        String can = link.alive() ? String.valueOf(s.optJSONArray("can")) : "";
+        boolean low = s.optDouble("low_want", 0) > 0 || s.optDouble("low", 0) > 0;
+        int n = 0;
+        for (int i = 0; i < MOVES.length; i++) {
+            boolean has = can.contains("\"" + MOVES[i][0] + "\"");
+            if (has) n++;
+            show(moveB[i], has); on(moveB[i], d && !low); label(moveB[i], asked == i ? "End" : MOVES[i][1], asked == i);
+        }
+        boolean l = can.contains("\"low\"");
+        show(lowB, l); on(lowB, d); label(lowB, s.optDouble("low_want", 0) > 0 ? "Stand tall" : "Go low", low);
+        show(moveRow, l || n > 0);
+    }
+
+    private static void show(View v, boolean s) { int w = s ? View.VISIBLE : View.GONE; if (v.getVisibility() != w) v.setVisibility(w); }
+    private void label(Button b, String t, boolean lit) { if (!t.contentEquals(b.getText())) b.setText(t); Object k = lit; if (!k.equals(b.getTag())) { b.setTag(k); b.setBackground(round(lit ? 0xFF1F8A7F : 0xFF2C6BA8, px(8))); } }
+
     private boolean canDrive() { return link != null && link.ours() && link.fresh() && link.mode().equals("WALK") && !link.stopping(); }
 
     /** Same scale as RoboLegion's slider: n x 0.1 m/s forward; sideways and turning scale with it. */
@@ -530,6 +598,7 @@ public final class MainActivity extends Activity {
     private void stop() {
         ask(null, null, null);
         handsOff();
+        asked = -1; endLeft = 0;
         if (link == null) return;
         if (link.lastOurs()) say("STOP: stopping, then sitting down");
         else say("STOP pressed, but our policy does not have the robot: nothing to stop from here");
@@ -711,7 +780,7 @@ public final class MainActivity extends Activity {
         String mode = link.mode(), fault = s.isNull("fault") ? "" : s.optString("fault");
         if (alive != wasAlive) { log(alive ? "service answers" : "service link lost"); wasAlive = alive; }
 
-        String who = !alive ? (link.error.isEmpty() ? link.lockedOut ? "robot is in Travel mode: set up this phone, then connect again" : travel && !pairWhy.isEmpty() ? "not paired: " + pairWhy : "our service is not answering" : "no link: " + link.error)
+        String who = !alive ? (link.error.isEmpty() ? link.lockedOut ? "robot is in Travel mode: set up this phone, then connect again" : travel && !pairWhy.isEmpty() ? "not paired: " + pairWhy : ssh != null && ssh.installed() ? "not started yet: robot lying down, then press Start" : "our service is not answering" : "no link: " + link.error)
                 : ours ? "OUR POLICY  ·  " + mode : link.owner().equals("busy") ? "taking over ..." : s.optBoolean("lying") ? "ready: lying down, press Start" : "not ours yet: lay the robot down, then Start";
         top.setText((travel ? "TRAVEL  ·  " : "") + who + (stopping ? "  ·  STOPPING" : "") + (alive && s.optBoolean("sim") ? "  ·  SIMULATION" : ""));
         top.setTextColor(!alive || !fault.isEmpty() ? 0xFFFF7B7B : ours ? TEAL : TEXT);
@@ -754,6 +823,7 @@ public final class MainActivity extends Activity {
         on(cutB, ours && !mode.equals("DAMPING") && !mode.equals("PASSIVE"));
         boolean d = canDrive();
         move.usable(d); turn.usable(d);
+        moveTick(s);
         if (logPane != null) { boolean dirty; synchronized (lines) { dirty = logDirty; } if (dirty) logText.setText(logAll()); }
     }
 
@@ -975,6 +1045,19 @@ public final class MainActivity extends Activity {
             public void onStartTrackingTouch(SeekBar b) { }
             public void onStopTrackingTouch(SeekBar b) { log("speed cap " + (speed.getProgress() + 1)); }
         });
+        moveRow = new LinearLayout(this);
+        moveRow.setVisibility(View.GONE);
+        moveRow.setBaselineAligned(false);
+        asked = -1; endLeft = 0; nLow = 0;
+        lowB = button("Go low", 0xFF2C6BA8, this::askLow);
+        for (int i = 0; i < MOVES.length; i++) { final int j = i; moveB[i] = button(MOVES[i][1], 0xFF2C6BA8, () -> askMove(j)); }
+        for (int i = -1; i < MOVES.length; i++) {
+            Button b = i < 0 ? lowB : moveB[i];
+            b.setTextSize(11);
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, px(40), 1); p.setMargins(px(2), 0, px(2), px(6));
+            moveRow.addView(b, p);
+        }
+        sp.addView(moveRow);
         sp.addView(speedText); sp.addView(speed, new LinearLayout.LayoutParams(-1, px(32)));
         FrameLayout.LayoutParams sl = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         sl.setMargins(px(160), 0, px(160), px(8));
@@ -998,7 +1081,7 @@ public final class MainActivity extends Activity {
         startB = button("Start", 0xFF1F8A7F, this::start);
         standB = button("Stand", 0xFF2C6BA8, this::askStand);
         walkB = button("Walk", 0xFF2C6BA8, () -> { log("Walk"); sendLimits(); link.cmd("walk"); });
-        sitB = button("Sit", 0xFF2C6BA8, () -> { log("Sit"); handsOff(); link.cmd("sit"); });
+        sitB = button("Sit", 0xFF2C6BA8, () -> { log("Sit"); handsOff(); endMove(); link.cmd("sit"); });
         cutB = button("Cut motors (hold)", 0xFF7A2E2E, () -> say("Cutting the motors DROPS a standing robot. Hold the button to do it"));
         cutB.setTextSize(12);
         cutB.setOnLongClickListener(v -> { cut(); return true; });

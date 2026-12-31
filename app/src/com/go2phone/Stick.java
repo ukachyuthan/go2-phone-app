@@ -41,7 +41,15 @@ final class Stick extends View {
         float n = (float) Math.hypot(dx, dy);
         if (n > 1) { dx /= n; dy /= n; }
         x = dead(dx); y = dead(dy);
+        float sx = straight(x, y), sy = straight(y, x);  // a thumb is rarely exactly straight: real drives were up to 11 deg off
+        x = sx; y = sy;
         invalidate(); l.moved();
+    }
+
+    /** Within about 11 degrees of an axis counts as straight; from there it grows smoothly, and at 45 degrees nothing changes. */
+    static float straight(float a, float along) {
+        float m = Math.abs(a), b = 0.2f * Math.abs(along);
+        return m >= Math.abs(along) ? a : m <= b ? 0 : Math.signum(a) * (m - b) / 0.8f;
     }
 
     private static float dead(float v) { return Math.abs(v) < 0.12f ? 0 : (v - Math.signum(v) * 0.12f) / 0.88f; }

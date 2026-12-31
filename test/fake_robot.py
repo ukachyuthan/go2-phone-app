@@ -32,6 +32,23 @@ _s = open(_f).read()
 assert 'soc=round(s["soc"])' in _s
 open(_f, "w").write(_s.replace('soc=round(s["soc"])', f'soc=int(open("{OUT}/soc").read() or 0) if os.path.exists("{OUT}/soc") else round(s["soc"])'))
 
+if os.environ.get("MOVES"):  # for t12: policies with the low / look / shake / cross inputs (the last three do nothing in them), and a floor that follows the body height
+    import hashlib, json, shutil
+    G = f"{LOCO}/go2mimic"
+    for f in ("skills_runner.py", "skills_motion.py", "request_motion.py"): shutil.copy(f"{G}/scripts/{f}", BUNDLE)
+    subprocess.run([PY, "-c", f"import sys; sys.path[:0] = ['{G}/scripts', '{LOCO}/source/go2_gym']; import skills_runner as S; S.pad('{G}/runs/fast_k4_on_s2/final.npz', '{BUNDLE}/moves.npz')"], check=True)
+    json.dump([dict(name=n, file=f, note="", md5=hashlib.md5(open(f"{BUNDLE}/{f}", "rb").read()).hexdigest()) for n, f in (("Moves", "moves.npz"), ("Upgrade 4", "cand_up4_0900.npz"))], open(f"{BUNDLE}/candidates.json", "w"))
+    open(f"{BUNDLE}/ACTIVE", "w").write("moves.npz\n")
+    _s = open(_f).read(); assert _s.count("doing=self.asked,") == 1
+    open(_f, "w").write(_s.replace("doing=self.asked,", f'doing=(open("{OUT}/h", "w").write(str(s.get("height", .32))), self.asked)[1],'))
+
+
+def floor(flat):
+    if not os.environ.get("MOVES"): return flat
+    try: h = float(open(f"{OUT}/h").read())
+    except (OSError, ValueError): h = .32
+    return flat + min(.05, max(-.25, h - .32))
+
 
 def start_service():
     if procs.get("svc") and procs["svc"].poll() is None:
@@ -129,7 +146,7 @@ async def main():
     w = H.Writer()
     while True:
         if not os.path.exists(f"{OUT}/map_off"):
-            w.put(H.FLAT, 0.93, time.monotonic())
+            w.put(floor(H.FLAT), 0.93, time.monotonic())
         await asyncio.sleep(0.02)
 
 
